@@ -387,7 +387,9 @@ public:
         // whole amp-env release and then hard-cut the voice (click + wrong length).
         float gk = 1.0f - std::exp(-1.0f / (0.003f * (float)sampleRate));
         gateAmp += ((gated ? 1.0f : 0.0f) - gateAmp) * gk;
-        bool done = (p.vcaMode == 1) ? (!fenv.isActive() && !aenv.isActive())
+        // the amp envelope alone decides: a longer filter-env release on a
+        // silent voice used to keep it allocated (needless steals)
+        bool done = (p.vcaMode == 1) ? !aenv.isActive()
                                      : (gateAmp < 1.0e-4f);
         if (done && !gated)
         {
@@ -540,7 +542,7 @@ public:
         float cutoffHz = p.cutoff
             * std::pow(2.0f, envAmt * 6.0f * fenvV)
             * std::pow(2.0f, (p.lfoVcf + p.leverVcf) * 3.0f * lfo)
-            * std::pow(2.0f, p.keytrk * ((float)note - 60.0f) / 12.0f);
+            * std::pow(2.0f, p.keytrk * (curMidi1 + p.pitchBend - 60.0f) / 12.0f);
         cutoffHz = juce::jlimit(30.0f, 19000.0f, cutoffHz * slopCut);
 
         float filtered = vcf.process(osc, cutoffHz, p.reso, sampleRate, p.slope == 1);
@@ -915,7 +917,7 @@ public:
             pos = (pos + 1) % len;
         }
     }
-    void clear() { std::fill(bufL.begin(), bufL.end(), 0.0f); std::fill(bufR.begin(), bufR.end(), 0.0f); }
+    void clear() { std::fill(bufL.begin(), bufL.end(), 0.0f); std::fill(bufR.begin(), bufR.end(), 0.0f); lpL = lpR = 0.0f; }
 private:
     double sampleRate = 44100.0; std::vector<float> bufL, bufR; int len = 1024, pos = 0; float lpL = 0, lpR = 0;
     float curSamples = -1.0f, kTime = 0.0003f, kDamp = 0.25f;

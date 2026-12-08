@@ -176,12 +176,12 @@ void Ersa8Processor::prepareToPlay(double sampleRate, int samplesPerBlock)
     delay.prepare(sampleRate);
     reverb.prepare(sampleRate);
     sat.prepare(sampleRate);
-    lowShelf.coefficients  = juce::dsp::IIR::Coefficients<float>::makeLowShelf(sampleRate, 220.0f, 0.7f, 1.0f);
-    highShelf.coefficients = juce::dsp::IIR::Coefficients<float>::makeHighShelf(sampleRate, 5200.0f, 0.7f, 1.0f);
+    lowShelf.state  = juce::dsp::IIR::Coefficients<float>::makeLowShelf(sampleRate, 220.0f, 0.7f, 1.0f);
+    highShelf.state = juce::dsp::IIR::Coefficients<float>::makeHighShelf(sampleRate, 5200.0f, 0.7f, 1.0f);
     lowShelf.prepare(spec); highShelf.prepare(spec);
-    subHP.coefficients = juce::dsp::IIR::Coefficients<float>::makeHighPass(sampleRate, 20.0f, 0.7071f);
+    subHP.state = juce::dsp::IIR::Coefficients<float>::makeHighPass(sampleRate, 20.0f, 0.7071f);
     subHP.prepare(spec);
-    subHP2.coefficients = juce::dsp::IIR::Coefficients<float>::makeHighPass(sampleRate, 20.0f, 0.7071f);
+    subHP2.state = juce::dsp::IIR::Coefficients<float>::makeHighPass(sampleRate, 20.0f, 0.7071f);
     subHP2.prepare(spec);
     lfoSm = 0.0f;
     // scratch buffers sized up front: no heap allocation on the audio thread
@@ -195,6 +195,7 @@ void Ersa8Processor::prepareToPlay(double sampleRate, int samplesPerBlock)
     smCut = d0.cutoff; smRes = d0.reso; smL1 = d0.vco1level; smL2 = d0.vco2level;
     smPw1 = d0.vco1pw; smPw2 = d0.vco2pw; smVol = d0.volume; smT2 = d0.vco2tune;
     smMix1 = d0.mix1; smMix2 = d0.mix2; smXmod = d0.xmod; smDrive = d0.drive;
+    smEqLow = d0.eqLow; smEqHigh = d0.eqHigh;
     limGain = 1.0f; limPeak = 0.0f;
     bendSm = bendSemis;
 }
@@ -281,9 +282,10 @@ int Ersa8Processor::allocateVoice(int note, bool monoLike)
         if (voices[0].active) return 0;
         voices[0].active = true; return 0;
     }
-    // existing voice with same note? retrigger
+    // same note still held (e.g. sustain pedal)? retrigger it. A releasing
+    // voice is left alone: the repeat takes a fresh voice so the release rings
     for (int i = 0; i < kVoices; ++i)
-        if (voices[i].active && voices[i].note == note) return i;
+        if (voices[i].active && voices[i].note == note && !voices[i].isReleasing()) return i;
     // free voice, rotating (JP-8 style): repeated notes land on fresh voices,
     // so releases ring out instead of being retriggered
     for (int k = 0; k < kVoices; ++k)
@@ -515,6 +517,16 @@ void Ersa8Processor::arpStep(double stepSamples)
     arpGateLeft = gate < 0.999f ? juce::jmax(1.0, stepSamples * gate) : 0.0;
 }
 
+// bit-exact below 0 dBFS (a tanh on every sample coloured healthy signals),
+// smoothly bounded above it
+static inline float softCeil(float x)
+{
+    float ax = std::fabs(x);
+    if (ax <= 1.0f) return x;
+    float over = ax - 1.0f;
+    return (x > 0.0f ? 1.0f : -1.0f) * (1.0f + over / (1.0f + over * over));
+}
+
 void Ersa8Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
     juce::ScopedNoDenormals noDenormals;
@@ -600,9 +612,10 @@ void Ersa8Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBu
                          odd ? 1.0 - arpSwing : 1.0 + arpSwing };
     };
     auto stepsAt = [&](double beat) { return (beat - arpAnchor) * divMult[arpDiv]; };
-    if (arpGrid && (!arpSynced || std::abs(ppqStart - arpExpectPpq) > 1.0e-3))
+    if (arpGrid && (!arpSynced || std::abs(ppqStart - arpExpectPpq) > 0.5 / divMult[arpDiv]))
     {
-        // transport started, arp switched on, or a loop / seek jump: the
+        // transport started, arp switched on, or a loop / seek jump (more than
+        // half a step off the prediction, so tempo ramps don't count): the
         // pattern restarts right here (step 0 now)
         arpAnchor = ppqStart;
         arpSlot = -1;
@@ -747,7 +760,17 @@ void Ersa8Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBu
 
     if (!p.fxBypass)
     {
-        if (p.chOn) chorus.process(outL, outR ? outR : outL, numSamples, p.chRate, p.chDepth, p.chMix * 0.9f, p.chMode);
+        if (p.chOn)
+        {
+            if (outR) chorus.process(outL, outR, numSamples, p.chRate, p.chDepth, p.chMix * 0.9f, p.chMode);
+            else
+            {
+                // mono bus: run the chorus on a scratch copy so each sample is processed once
+                std::copy(outL, outL + numSamples, mixR.begin());
+                chorus.process(outL, mixR.data(), numSamples, p.chRate, p.chDepth, p.chMix * 0.9f, p.chMode);
+                for (int s = 0; s < numSamples; ++s) outL[s] = 0.5f * (outL[s] + mixR[(size_t)s]);
+            }
+        }
         if (p.phOn && outR) phaser.process(outL, outR, numSamples, p.phRate, p.phDepth, p.phFb, p.phMix);
         if (p.dlOn && outR)
         {
@@ -763,17 +786,25 @@ void Ersa8Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBu
         // EQ post (uses rate cached from prepareToPlay — never trust getSampleRate here)
         // coefficients rewritten in place, only when the gain changes (the old
         // per-block make*() heap-allocated on the audio thread)
-        if (p.eqLow != lastEqLow)
+        // the gains glide (~30 ms) so fast knob moves / automation don't step the shelves
         {
-            *lowShelf.coefficients = juce::dsp::IIR::ArrayCoefficients<float>::makeLowShelf(cachedSr, 220.0f, 0.7f,
-                                        juce::Decibels::decibelsToGain(p.eqLow));
-            lastEqLow = p.eqLow;
+            const float k = 1.0f - std::exp(-(float)numSamples / (0.030f * (float)cachedSr));
+            smEqLow  += (p.eqLow  - smEqLow)  * k;
+            smEqHigh += (p.eqHigh - smEqHigh) * k;
+            if (std::abs(smEqLow - p.eqLow) < 0.005f)   smEqLow = p.eqLow;
+            if (std::abs(smEqHigh - p.eqHigh) < 0.005f) smEqHigh = p.eqHigh;
         }
-        if (p.eqHigh != lastEqHigh)
+        if (smEqLow != lastEqLow)
         {
-            *highShelf.coefficients = juce::dsp::IIR::ArrayCoefficients<float>::makeHighShelf(cachedSr, 5200.0f, 0.7f,
-                                        juce::Decibels::decibelsToGain(p.eqHigh));
-            lastEqHigh = p.eqHigh;
+            *lowShelf.state = juce::dsp::IIR::ArrayCoefficients<float>::makeLowShelf(cachedSr, 220.0f, 0.7f,
+                                        juce::Decibels::decibelsToGain(smEqLow));
+            lastEqLow = smEqLow;
+        }
+        if (smEqHigh != lastEqHigh)
+        {
+            *highShelf.state = juce::dsp::IIR::ArrayCoefficients<float>::makeHighShelf(cachedSr, 5200.0f, 0.7f,
+                                        juce::Decibels::decibelsToGain(smEqHigh));
+            lastEqHigh = smEqHigh;
         }
         // always run: unity shelves are transparent, and switching the filters
         // in/out around a threshold used to jump their state (click)
@@ -792,10 +823,11 @@ void Ersa8Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBu
     }
 
     // safety: musical peak limiter (fast attack catches sweep bursts, slow
-    // release avoids pumping) + tanh backstop so output is always bounded.
+    // release avoids pumping) + soft ceiling so output is always bounded.
     // Stereo-linked: peak detected across channels, one shared gain trajectory.
-    // Idle gate: after ~6 s with no active voice, ramp to exact digital zero
-    // so idle output is bit-silent (no tail micro-ring, no denormal whisper).
+    // Idle gate: once no voice is active AND the output has stayed below
+    // -90 dBFS for 1 s (FX tails included), ramp to exact digital zero so idle
+    // output is bit-silent (no tail micro-ring, no denormal whisper).
     {
         float att = 1.0f - std::exp(-1.0f / (0.0003f * (float)cachedSr));
         float rel = 1.0f - std::exp(-1.0f / (0.080f * (float)cachedSr));
@@ -803,10 +835,13 @@ void Ersa8Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBu
         const float thr = 0.7f;
         bool anyActive = false;
         for (auto& v : voices) if (v.active) { anyActive = true; break; }
-        if (anyActive) idleSamples = 0;
-        else idleSamples += numSamples;
-        bool shouldClose = idleSamples > (int)(6.0 * cachedSr);
         int nch = buffer.getNumChannels();
+        float blockPeak = 0.0f;
+        for (int ch = 0; ch < nch; ++ch) blockPeak = juce::jmax(blockPeak, buffer.getMagnitude(ch, 0, numSamples));
+        if (anyActive || blockPeak > 3.2e-5f) idleSamples = 0; // -90 dBFS
+        else idleSamples += numSamples;
+        bool shouldClose = idleSamples > (int)(1.0 * cachedSr);
+        const bool wasOpen = gateG > 0.0f;
         for (int s = 0; s < numSamples; ++s)
         {
             if (shouldClose && gateG > 0.0f) gateG = juce::jmax(0.0f, gateG - gateStep);
@@ -819,7 +854,13 @@ void Ersa8Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBu
             float target = (limPeak > thr) ? thr / limPeak : 1.0f;
             limGain += (target - limGain) * (target < limGain ? att : rel);
             for (int ch = 0; ch < nch; ++ch)
-                buffer.setSample(ch, s, std::tanh(buffer.getSample(ch, s) * limGain) * gateG);
+                buffer.setSample(ch, s, softCeil(buffer.getSample(ch, s) * limGain) * gateG);
+        }
+        // gate fully closed: drop the (already inaudible) FX state so nothing
+        // resurfaces with a step when the next note reopens it
+        if (wasOpen && gateG <= 0.0f)
+        {
+            delay.clear(); reverb.clear(); sat.reset(); chorus.clear(); phaser.clear();
         }
     }
     // output meter (peak with ~300 ms fall) + scope ring for the editor

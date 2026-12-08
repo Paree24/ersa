@@ -17,7 +17,7 @@ jobs:
             label: Linux
             vst3: build/ERSA_artefacts/Release/VST3/ERSA.vst3
             standalone: build/ERSA_artefacts/Release/Standalone/ERSA
-          - os: macos-14
+          - os: macos-15
             label: macOS
             vst3: build/ERSA_artefacts/Release/VST3/ERSA.vst3
             standalone: build/ERSA_artefacts/Release/Standalone/ERSA.app

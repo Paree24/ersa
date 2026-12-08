@@ -442,6 +442,7 @@ int main(int argc, char** argv)
                 set(*q, P::VCO1_LEVEL, 0.0f); set(*q, P::VCO2_LEVEL, 1.0f); set(*q, P::VCO2_WAVE, 3);
                 set(*q, P::VCO2_RANGE, 5); set(*q, P::VCO2_TUNE, 0.0f); set(*q, P::SUBLEVEL, 0.0f);
                 set(*q, P::CUTOFF, 18000.0f); set(*q, P::HPF, 0); set(*q, P::AS, 1.0f);
+                set(*q, P::FXBYPASS, 1.0f); // the master 20 Hz high-pass (now on both channels) would eat a 1 Hz wave
                 auto o = render(*q, 260, { note });
                 int zc = 0;
                 for (size_t i = 22050; i < o.size(); ++i) if ((o[i - 1] < 0) != (o[i] < 0)) ++zc;
@@ -449,6 +450,29 @@ int main(int argc, char** argv)
             }
             printf("VCO-2 LOW: %.2f Hz on C3, %.2f Hz on C5\n", hz[0], hz[1]);
             CHECK(std::abs(hz[0] - 1.0) < 0.35 && std::abs(hz[1] - 1.0) < 0.35, "VCO-2 LOW runs at ~1 Hz on any key");
+        }
+        // master EQ + 20 Hz high-pass run on BOTH channels (IIR::Filter is mono:
+        // the right channel used to get no EQ and no DC/subsonic filter)
+        {
+            auto energy = [&](float eqLow, double& eL, double& eR) {
+                auto q = make();
+                set(*q, P::EQLOW, eqLow);
+                juce::AudioBuffer<float> b(2, 512);
+                eL = eR = 0;
+                for (int k = 0; k < 120; ++k)
+                {
+                    juce::MidiBuffer m;
+                    if (k == 0) m.addEvent(juce::MidiMessage::noteOn(1, 36, 0.8f), 0);
+                    b.clear(); q->processBlock(b, m);
+                    if (k < 20) continue;
+                    for (int i = 0; i < 512; ++i) { eL += b.getSample(0, i) * b.getSample(0, i); eR += b.getSample(1, i) * b.getSample(1, i); }
+                }
+            };
+            double l0, r0, l1, r1;
+            energy(0.0f, l0, r0); energy(12.0f, l1, r1);
+            const double gL = 10.0 * std::log10(l1 / l0), gR = 10.0 * std::log10(r1 / r0);
+            printf("EQ low +12 dB on a C1: left +%.2f dB, right +%.2f dB\n", gL, gR);
+            CHECK(gL > 3.0 && std::abs(gL - gR) < 0.5, "master EQ boosts left and right alike");
         }
         // band-limited hard sync: little energy off the master's harmonics
         {

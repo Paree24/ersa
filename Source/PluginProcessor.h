@@ -107,13 +107,15 @@ private:
     DelayFX delay;
     ModVerb reverb;
     SatFX sat;
-    juce::dsp::IIR::Filter<float> lowShelf, highShelf;
-    juce::dsp::IIR::Filter<float> subHP, subHP2; // 20 Hz cleanup: kills DC + subsonics
+    // IIR::Filter is mono: the duplicator runs one filter state per channel
+    using StereoIIR = juce::dsp::ProcessorDuplicator<juce::dsp::IIR::Filter<float>, juce::dsp::IIR::Coefficients<float>>;
+    StereoIIR lowShelf, highShelf;
+    StereoIIR subHP, subHP2; // 20 Hz cleanup: kills DC + subsonics
     juce::dsp::ProcessSpec spec {};
     double cachedSr = 44100.0;
     float lfoSm = 0.0f; // tiny slew on LFO output (removes saw/square wrap thumps)
     float limGain = 1.0f, limPeak = 0.0f; // master transient limiter state
-    int idleSamples = 0;   // samples since last active voice (for idle gate)
+    int idleSamples = 0;   // samples of silent output with no active voice (for idle gate)
     float gateG = 1.0f;    // idle gate gain (1 open, ramps to 0 after long silence)
     // per-sample smoother states (kill zipper noise / preset-change bursts)
     float smCut = 3500.0f, smRes = 0.25f, smL1 = 0.8f, smL2 = 0.8f;
@@ -161,6 +163,7 @@ private:
     // audio-thread scratch + deferred UI requests
     std::vector<float> mixL, mixR;
     float lastEqLow = 1.0e9f, lastEqHigh = 1.0e9f;
+    float smEqLow = 0.0f, smEqHigh = 0.0f; // EQ gains (dB), glided per block
     std::atomic<bool> panicRequest { false }, initRequest { false };
     void doPanic();
     void doInitReset();
